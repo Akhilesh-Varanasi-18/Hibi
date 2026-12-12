@@ -18,7 +18,8 @@
 const axios = require("axios");
 require("dotenv").config();
 
-const BASE_URL = (process.env.BASE_URL || "http://localhost:5001").replace(/\/$/, "");
+const BASE_URL = (process.env.BASE_URL || "http://127.0.0.1:3001").replace(/\/$/, "");
+const RATE_LIMIT_WINDOW_SECONDS = 62;
 const KEY = String(process.env.ATTENDANCE_API_KEY || "");
 const BEARER = String(process.env.TEST_BEARER_TOKEN || "");
 
@@ -85,6 +86,24 @@ const describe = (path, params) => {
   return q ? `${path}?${q}` : path;
 };
 
+/**
+ * The gate rate-limits the public branch at 60 requests/minute per IP, and
+ * EVERY anonymous request counts -- including the 401s and 400s this script
+ * fires deliberately. Without a pause the later phases would come back 429
+ * and look like failures. Waiting out the window keeps each phase honest;
+ * the burst at the end is where rate limiting is actually tested.
+ */
+const cooldown = async (why) => {
+  process.stdout.write(
+    `\n  waiting ${RATE_LIMIT_WINDOW_SECONDS}s for the rate-limit window to clear (${why})`
+  );
+  for (let i = 0; i < RATE_LIMIT_WINDOW_SECONDS; i += 1) {
+    await new Promise((r) => setTimeout(r, 1000));
+    if (i % 10 === 9) process.stdout.write(".");
+  }
+  process.stdout.write(" done\n");
+};
+
 (async () => {
   console.log(`\nTarget : ${BASE_URL}`);
   console.log(
@@ -126,6 +145,8 @@ const describe = (path, params) => {
     const res = await call(method, path, params, { "x-api-key": "" });
     check(`empty key -> ${describe(path, params)}`, 401, res.status);
   }
+
+  await cooldown("36 rejection cases fired");
 
   // ── 5. the right key ─────────────────────────────────────────────
   for (const [method, path, params] of PUBLIC_ENDPOINTS) {
@@ -180,6 +201,8 @@ const describe = (path, params) => {
       res.status
     );
   }
+
+  await cooldown("23 more cases fired; the burst below needs a clean window");
 
   // ── 9. rate limiting ─────────────────────────────────────────────
   {

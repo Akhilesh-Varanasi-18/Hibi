@@ -40,6 +40,30 @@ const normalizePath = (p = "") =>
 const isPublicAttendanceRoute = (path) =>
   PUBLIC_ATTENDANCE_ROUTES.includes(normalizePath(path));
 
+/**
+ * The calling client's address.
+ *
+ * This application does not set `trust proxy`, deliberately -- doing so would
+ * change req.ip, req.protocol and req.secure for every route, and the auth
+ * cookie's `secure` flag keys off NODE_ENV rather than the request, so the
+ * blast radius is not worth it. Instead the client address is resolved here,
+ * for this middleware only.
+ *
+ * Nginx is configured with `proxy_set_header X-Forwarded-For
+ * $proxy_add_x_forwarded_for`, which APPENDS the real peer to whatever the
+ * client sent. Anything a caller puts in that header therefore ends up to the
+ * LEFT of the address nginx added, so the last entry is the only one that can
+ * be trusted. This assumes exactly one proxy hop, which is this deployment.
+ */
+const clientIp = (req) => {
+  const forwarded = req.headers["x-forwarded-for"];
+  if (typeof forwarded === "string" && forwarded.trim()) {
+    const hops = forwarded.split(",").map((h) => h.trim()).filter(Boolean);
+    if (hops.length) return hops[hops.length - 1];
+  }
+  return req.ip || req.connection?.remoteAddress || "unknown";
+};
+
 /* ------------------------------------------------------------------ *
  * Rate limiting -- in-memory, per IP, public branch only.
  * Deliberately dependency-free so deploying this is "git pull + restart"
@@ -112,7 +136,7 @@ const resolvePublicOrgId = async () => {
  * ------------------------------------------------------------------ */
 const logPublicCall = (req, outcome) => {
   const stamp = getISTDateAndTime().toISOString().replace("T", " ").slice(0, 19);
-  const ip = req.ip || req.connection?.remoteAddress || "unknown";
+  const ip = clientIp(req);
   console.log(
     `[publicAttendance] ${stamp} IST  ${ip}  ${req.method} ${req.originalUrl}  -> ${outcome}`
   );
@@ -128,8 +152,7 @@ const publicAttendanceAccess = async (req, res, next) => {
   if (hasBearer || hasCookie) return verifyUser(req, res, next);
 
   try {
-    const ip = req.ip || req.connection?.remoteAddress || "unknown";
-    const limit = takeRateLimitToken(ip);
+    const limit = takeRateLimitToken(clientIp(req));
     if (!limit.allowed) {
       logPublicCall(req, "429 rate limited");
       res.set("Retry-After", String(limit.retryAfterSeconds));
