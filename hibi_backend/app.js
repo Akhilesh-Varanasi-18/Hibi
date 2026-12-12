@@ -49,7 +49,7 @@ app.use(
     },
     credentials: true, // This is crucial for cookies to work
     methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
-    allowedHeaders: ["Content-Type", "Authorization"],
+    allowedHeaders: ["Content-Type", "Authorization", "x-api-key"],
     exposedHeaders: ["Set-Cookie"], // Expose Set-Cookie header to frontend
   })
 );
@@ -144,6 +144,9 @@ const {
   router: attendenceStatusTypesRouter,
 } = require("./src/routes/AttedenceRouterManagement/attendenceStatusTypesRouter");
 const {
+  router: publicAttendanceStatsRouter,
+} = require("./src/routes/AttedenceRouterManagement/publicAttendanceStatsRouter");
+const {
   router: tripRouter,
 } = require("./src/routes/TripRouterManagement/tripRouter");
 const thumbRequestRouter = require("./src/routes/AttedenceRouterManagement/thumbRequestRouter");
@@ -187,6 +190,11 @@ app.use("/api/password", passwordRouter);
 app.use("/api/team", teamRouter);
 app.use("/api/employee-bank-details", employeeBankDetailsRouter);
 app.use("/api/trip-type", tripTypeRouter);
+// Aggregate-only statistics. Reachable by a signed-in user as usual, or by an
+// external caller holding the shared x-api-key -- see
+// src/middleware/publicAttendanceAccess.js. Mounted before the main attendance
+// router so /stats/* never falls through to it.
+app.use("/api/attendance/stats", publicAttendanceStatsRouter);
 app.use("/api/attendance", attendanceRouter);
 app.use("/api/attendence-status-types", attendenceStatusTypesRouter);
 app.use("/api/trip", tripRouter);
