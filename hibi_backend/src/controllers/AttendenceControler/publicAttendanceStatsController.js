@@ -145,25 +145,61 @@ const resolveOrgId = (req) => {
   return new ObjectId(orgId);
 };
 
-/** statusId -> canonical label, built from this org's attendance status types. */
+/**
+ * statusId -> canonical label, built from this org's attendance status types.
+ *
+ * Organisations configure these rows themselves and the data is not
+ * consistent between them: Torii, for instance, carries twelve rows where
+ * there should be six, with both "P" and "PR" for PRESENT. So the full name
+ * is matched first and the short code only used as a fallback -- the name is
+ * the field people actually fill in meaningfully.
+ *
+ * A status that matches NEITHER is counted as `unclassified` and reported as
+ * such. It must never be folded silently into `present`: that turns a
+ * configuration problem in one org into a wrong attendance figure that looks
+ * perfectly plausible.
+ */
+const NAME_LABELS = {
+  PRESENT: "present",
+  ABSENT: "absentMarked",
+  "WORK FROM HOME": "workFromHome",
+  WORKFROMHOME: "workFromHome",
+  "FIRST HALF": "halfDay",
+  "SECOND HALF": "halfDay",
+  "HALF DAY": "halfDay",
+  "FULL DAY": "onLeave",
+  LEAVE: "onLeave",
+};
+
 const SHORT_NAME_LABELS = {
   P: "present",
+  PR: "present",
   WFH: "workFromHome",
   FH: "halfDay",
   SH: "halfDay",
+  HD: "halfDay",
   FD: "onLeave",
+  L: "onLeave",
   AB: "absentMarked",
 };
 
 const getStatusLabelMap = async (orgId) => {
   const types = await attendenceStatusTypesSchema
-    .find({ orgId }, { _id: 1, shortName: 1 })
+    .find({ orgId }, { _id: 1, name: 1, shortName: 1 })
     .lean();
 
   const map = new Map();
   types.forEach((t) => {
-    const label = SHORT_NAME_LABELS[t.shortName];
-    if (label) map.set(t._id.toString(), label);
+    const byName = NAME_LABELS[String(t.name || "").trim().toUpperCase()];
+    const byShort = SHORT_NAME_LABELS[String(t.shortName || "").trim().toUpperCase()];
+    const label = byName || byShort;
+    if (label) {
+      map.set(t._id.toString(), label);
+    } else {
+      console.warn(
+        `[attendanceStats] org ${orgId}: attendance status "${t.name}" (${t.shortName}) is not recognised; its records will be reported as unclassified.`
+      );
+    }
   });
   return map;
 };
@@ -276,6 +312,7 @@ const emptyDay = () => ({
   halfDay: 0,
   onLeave: 0,
   absentMarked: 0,
+  unclassified: 0,
   lateArrivals: 0,
 });
 
@@ -302,14 +339,21 @@ const buildDailySeries = async (orgId, fromStr, toStr) => {
     const date = row._id.date;
     if (!date) return;
     if (!buckets[date]) buckets[date] = emptyDay();
-    const label = statusLabels.get(String(row._id.statusId)) || "present";
+    const label = statusLabels.get(String(row._id.statusId)) || "unclassified";
     buckets[date][label] += row.count;
     buckets[date].lateArrivals += row.late || 0;
   });
 
+  // Days that have not happened yet carry no attendance and must not be
+  // counted as absence. Without this a query for the current month divides by
+  // the whole month's working days while only part of it has elapsed, and
+  // reports an attendance percentage roughly half what it should be.
+  const today = istToday();
+
   const days = listDates(fromStr, toStr).map((date) => {
     const holiday = holidayMap[date] || null;
     const isWorkingDay = !holiday && !isSunday(date);
+    const isFuture = date > today;
     const totalStaff = headcountOn(roster, date);
     const bucket = buckets[date] || emptyDay();
 
@@ -318,8 +362,9 @@ const buildDailySeries = async (orgId, fromStr, toStr) => {
       bucket.workFromHome +
       bucket.halfDay +
       bucket.onLeave +
-      bucket.absentMarked;
-    const absent = Math.max(0, totalStaff - accountedFor);
+      bucket.absentMarked +
+      bucket.unclassified;
+    const absent = isFuture ? 0 : Math.max(0, totalStaff - accountedFor);
 
     // A half day counts as half a day attended.
     const attended = bucket.present + bucket.workFromHome + bucket.halfDay * 0.5;
@@ -327,6 +372,7 @@ const buildDailySeries = async (orgId, fromStr, toStr) => {
     return {
       date,
       isWorkingDay,
+      isFuture,
       holiday,
       totalStaff,
       present: bucket.present,
@@ -334,8 +380,10 @@ const buildDailySeries = async (orgId, fromStr, toStr) => {
       halfDay: bucket.halfDay,
       onLeave: bucket.onLeave,
       absent,
+      unclassified: bucket.unclassified,
       lateArrivals: bucket.lateArrivals,
-      attendancePercentage: isWorkingDay ? percentage(attended, totalStaff) : null,
+      attendancePercentage:
+        isWorkingDay && !isFuture ? percentage(attended, totalStaff) : null,
     };
   });
 
@@ -347,15 +395,25 @@ const buildDailySeries = async (orgId, fromStr, toStr) => {
   return { days, holidays, roster };
 };
 
+/**
+ * Totals and the average percentage.
+ *
+ * Only working days that have actually elapsed contribute. `workingDays` is
+ * how many the period contains; `elapsedWorkingDays` is how many of those are
+ * in the past, and is the figure the percentage is computed over.
+ */
 const summariseDays = (days) => {
   const workingDays = days.filter((d) => d.isWorkingDay);
-  const totals = workingDays.reduce(
+  const countedDays = workingDays.filter((d) => !d.isFuture);
+
+  const totals = countedDays.reduce(
     (acc, d) => {
       acc.present += d.present;
       acc.workFromHome += d.workFromHome;
       acc.halfDay += d.halfDay;
       acc.onLeave += d.onLeave;
       acc.absent += d.absent;
+      acc.unclassified += d.unclassified;
       acc.lateArrivals += d.lateArrivals;
       acc.staffDays += d.totalStaff;
       return acc;
@@ -366,6 +424,7 @@ const summariseDays = (days) => {
       halfDay: 0,
       onLeave: 0,
       absent: 0,
+      unclassified: 0,
       lateArrivals: 0,
       staffDays: 0,
     }
@@ -375,6 +434,7 @@ const summariseDays = (days) => {
 
   return {
     workingDays: workingDays.length,
+    elapsedWorkingDays: countedDays.length,
     nonWorkingDays: days.length - workingDays.length,
     totals,
     averageAttendancePercentage: percentage(attended, totals.staffDays),
@@ -452,6 +512,7 @@ const getStatusSummary = handle("status-summary", async (req, res) => {
     from,
     to,
     workingDays: summary.workingDays,
+    elapsedWorkingDays: summary.elapsedWorkingDays,
     staffDays: summary.totals.staffDays,
     statuses: {
       present: summary.totals.present,
@@ -459,6 +520,7 @@ const getStatusSummary = handle("status-summary", async (req, res) => {
       halfDay: summary.totals.halfDay,
       onLeave: summary.totals.onLeave,
       absent: summary.totals.absent,
+      unclassified: summary.totals.unclassified,
     },
     lateArrivals: summary.totals.lateArrivals,
     averageAttendancePercentage: summary.averageAttendancePercentage,
@@ -485,6 +547,7 @@ const getMonthlyStats = handle("monthly", async (req, res) => {
     from,
     to,
     workingDays: summary.workingDays,
+    elapsedWorkingDays: summary.elapsedWorkingDays,
     nonWorkingDays: summary.nonWorkingDays,
     holidays,
     totals: summary.totals,
@@ -513,6 +576,7 @@ const getYearlyStats = handle("yearly", async (req, res) => {
     months.push({
       month: key,
       workingDays: summary.workingDays,
+      elapsedWorkingDays: summary.elapsedWorkingDays,
       present: summary.totals.present,
       workFromHome: summary.totals.workFromHome,
       halfDay: summary.totals.halfDay,
@@ -530,6 +594,7 @@ const getYearlyStats = handle("yearly", async (req, res) => {
     from,
     to,
     workingDays: yearSummary.workingDays,
+    elapsedWorkingDays: yearSummary.elapsedWorkingDays,
     totals: yearSummary.totals,
     averageAttendancePercentage: yearSummary.averageAttendancePercentage,
     months,
@@ -552,6 +617,7 @@ const getRangeStats = handle("range", async (req, res) => {
     from,
     to,
     workingDays: summary.workingDays,
+    elapsedWorkingDays: summary.elapsedWorkingDays,
     nonWorkingDays: summary.nonWorkingDays,
     holidays,
     totals: summary.totals,
@@ -581,9 +647,14 @@ const getDepartmentStats = handle("departments", async (req, res) => {
       departmentSchema.find({ orgId }, { _id: 1, name: 1 }).lean(),
     ]);
 
-  const workingDays = listDates(from, to).filter(
+  // Only elapsed working days can be attended, so only they belong in the
+  // denominator -- otherwise a range running into the future reports every
+  // department well below its real attendance.
+  const today = istToday();
+  const allWorkingDays = listDates(from, to).filter(
     (d) => !holidayMap[d] && !isSunday(d)
-  ).length;
+  );
+  const workingDays = allWorkingDays.filter((d) => d <= today).length;
 
   const departmentNames = new Map(
     departments.map((d) => [String(d._id), d.name])
@@ -607,6 +678,7 @@ const getDepartmentStats = handle("departments", async (req, res) => {
         workFromHome: 0,
         halfDay: 0,
         onLeave: 0,
+        unclassified: 0,
       });
     }
     return buckets.get(key);
@@ -622,8 +694,10 @@ const getDepartmentStats = handle("departments", async (req, res) => {
     const deptKey = employeeDepartment.get(String(row._id.employeeId));
     if (!deptKey) return; // a record for somebody outside this roster
     const bucket = bucketFor(deptKey);
-    const label = statusLabels.get(String(row._id.statusId)) || "present";
-    if (label === "present") {
+    const label = statusLabels.get(String(row._id.statusId)) || "unclassified";
+    if (label === "unclassified") {
+      bucket.unclassified += row.count;
+    } else if (label === "present") {
       bucket.present += row.count;
       bucket.attendedDays += row.count;
     } else if (label === "workFromHome") {
@@ -646,6 +720,7 @@ const getDepartmentStats = handle("departments", async (req, res) => {
       workFromHome: b.workFromHome,
       halfDay: b.halfDay,
       onLeave: b.onLeave,
+      unclassified: b.unclassified,
       attendancePercentage: percentage(b.attendedDays, b.possibleDays),
     }))
     .sort((a, b) => b.attendancePercentage - a.attendancePercentage);
@@ -683,7 +758,7 @@ const getLateArrivalStats = handle("late", async (req, res) => {
   ]);
 
   const byDate = days
-    .filter((d) => d.isWorkingDay)
+    .filter((d) => d.isWorkingDay && !d.isFuture)
     .map((d) => ({ date: d.date, lateArrivals: d.lateArrivals }));
 
   const totalLateArrivals = byDate.reduce((sum, d) => sum + d.lateArrivals, 0);
