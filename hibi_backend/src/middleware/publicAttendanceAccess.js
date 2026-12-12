@@ -31,7 +31,10 @@ const PUBLIC_ATTENDANCE_ROUTES = [
   "/api/attendance/stats/yearly",
   "/api/attendance/stats/range",
   "/api/attendance/stats/departments",
-  "/api/attendance/stats/late",
+  // "/api/attendance/stats/late" is deliberately NOT exposed: lateIn is false
+  // on every attendance record Torii has, so the endpoint can only return
+  // zeros. Re-add it here and in publicAttendanceStatsRouter.js once
+  // late-arrival capture is working.
 ];
 
 const normalizePath = (p = "") =>

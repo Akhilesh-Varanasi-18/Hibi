@@ -38,11 +38,15 @@ const PUBLIC_ENDPOINTS = [
   ["GET", "/api/attendance/stats/yearly", { year }],
   ["GET", "/api/attendance/stats/range", { from: monthStart, to: today }],
   ["GET", "/api/attendance/stats/departments", { from: monthStart, to: today }],
-  ["GET", "/api/attendance/stats/late", { from: monthStart, to: today }],
+  // /late is not exposed; see PUBLIC_ATTENDANCE_ROUTES.
 ];
 
-/** Endpoints that carry pay or personal data. These must stay shut. */
-const PAY_ADJACENT_ENDPOINTS = [
+/**
+ * Routes that must stay shut to a key-holder: anything carrying pay or
+ * personal data, plus any stats route deliberately left off the allowlist.
+ */
+const MUST_STAY_SHUT = [
+  ["GET", "/api/attendance/stats/late", { from: monthStart, to: today }],
   ["POST", "/api/attendence-reports/get-attendence-report", { startDate: monthStart, endDate: today }],
   ["POST", "/api/pay-slips/get-payslips", {}],
   ["POST", "/api/employee-bank-details/get-bank-details", {}],
@@ -158,14 +162,14 @@ const cooldown = async (why) => {
     check(`right key -> ${describe(path, params)}`, 200, res.status, note);
   }
 
-  // ── 6. pay-adjacent endpoints stay shut, with and without the key ──
-  for (const [method, path, params] of PAY_ADJACENT_ENDPOINTS) {
+  // ── 6. unexposed + pay-adjacent routes stay shut, key or no key ──
+  for (const [method, path, params] of MUST_STAY_SHUT) {
     const without = await call(method, path, params);
-    check(`pay-adjacent, no key -> ${path}`, [401, 404], without.status);
+    check(`not exposed, no key -> ${path}`, [401, 404], without.status);
 
     const withKey = await call(method, path, params, { "x-api-key": KEY });
     check(
-      `pay-adjacent, WITH key -> ${path}`,
+      `not exposed, WITH key -> ${path}`,
       [401, 404],
       withKey.status,
       withKey.status === 200 ? "LEAK: on the allowlist and must be removed" : ""

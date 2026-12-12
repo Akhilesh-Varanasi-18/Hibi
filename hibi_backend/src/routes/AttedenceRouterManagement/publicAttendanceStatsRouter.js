@@ -7,7 +7,6 @@ const {
   getYearlyStats,
   getRangeStats,
   getDepartmentStats,
-  getLateArrivalStats,
 } = require('../../controllers/AttendenceControler/publicAttendanceStatsController');
 
 /**
@@ -71,13 +70,11 @@ const publicAttendanceStatsRouteDefinitions = [
     description: 'Department-wise attendance percentage for a period.',
     group: 'Attendance Statistics',
   },
-  {
-    method: 'GET',
-    path: '/late',
-    handlers: getLateArrivalStats,
-    description: 'Late-arrival counts and daily series for a period.',
-    group: 'Attendance Statistics',
-  },
+  // '/late' (getLateArrivalStats) is intentionally not registered. The
+  // controller is written and tested, but lateIn is false on every attendance
+  // record Torii has, so it could only ever answer with zeros. To bring it
+  // back once late-arrival capture works: restore the definition here and the
+  // path in PUBLIC_ATTENDANCE_ROUTES.
 ];
 
 const router = applyRoutes(publicAttendanceStatsRouteDefinitions);
